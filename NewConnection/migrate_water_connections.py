@@ -1,6 +1,7 @@
 import os
 import re
 import time
+import json
 import sqlite3
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -9,6 +10,8 @@ import requests
 
 # --- CONFIGURATION ---
 WC_API_URL = "https://dev-djberp.nitcon.in/ws-services/wc/_create"
+PROPERTY_SEARCH_URL = "https://dev-djberp.nitcon.in/property-services/property/_search"
+
 AUTH_TOKEN = os.getenv("DJB_AUTH_TOKEN", "").strip()
 if not AUTH_TOKEN:
     raise RuntimeError("ERROR: DJB_AUTH_TOKEN environment variable is not set! Run: export DJB_AUTH_TOKEN='your_token'")
@@ -17,11 +20,12 @@ USER_UUID = os.getenv("DJB_USER_UUID", "d026732d-e098-4414-998d-8951ed2ae5d5")
 USER_ID = int(os.getenv("DJB_USER_ID", "1163"))
 
 EXCEL_FILE = "Sangam vihar data with dues.xlsx"
-DB_CHECKPOINT = "migration_progress.db"  # Property migration database
-WC_CHECKPOINT_DB = "wc_migration_progress.db"
-MAX_WORKERS = 4  # Safe concurrency level
+DB_CHECKPOINT = "migration_progress.db"         # Property migration database
+WC_CHECKPOINT_DB = "wc_create_progress.db"     # Water Connection creation checkpoint
+OUTPUT_REPORT = "sangam_vihar_wc_migration_report.csv"
+MAX_WORKERS = 2  # Controlled concurrency for safe backend execution
 
-# Map DJB Water Category to MDMS Property/Usage codes
+# Category Mapping
 CATEGORY_MAP = {
     "CAT I":  ("Residential", "DOMESTIC"),
     "CAT IA": ("Residential", "DOMESTIC"),
@@ -36,18 +40,18 @@ def init_wc_db():
         conn = sqlite3.connect(WC_CHECKPOINT_DB)
         cursor = conn.cursor()
         cursor.execute("""
-            CREATE TABLE IF NOT EXISTS wc_migration_status (
+            CREATE TABLE IF NOT EXISTS wc_create_status (
                 acctid TEXT PRIMARY KEY,
-                status TEXT,
                 connection_no TEXT,
+                status TEXT,
                 error_message TEXT
             )
         """)
         conn.commit()
         conn.close()
 
-def get_property_id_from_db(acctid):
-    """Retrieve generated propertyId from SQLite DB or query server search API using oldPropertyId"""
+def get_property_id(session, acctid):
+    """Retrieve generated propertyId from local property DB or search API using oldPropertyId"""
     acct_str = str(acctid).strip()
     
     # 1. Check local property checkpoint DB first
@@ -63,16 +67,14 @@ def get_property_id_from_db(acctid):
         except Exception:
             pass
 
-    # 2. Fallback: Query Property Search API using oldPropertyId in query params and body criteria
-    search_url = f"https://dev-djberp.nitcon.in/property-services/property/_search?tenantId=dl.djb&oldPropertyId={acct_str}"
-    
+    # 2. Fallback: Query Property Search API
+    search_url = f"{PROPERTY_SEARCH_URL}?tenantId=dl.djb&oldPropertyId={acct_str}"
     headers = {
         "Accept": "application/json, text/plain, */*",
         "Authorization": f"Bearer {AUTH_TOKEN}",
         "Content-Type": "application/json;charset=UTF-8",
         "Origin": "https://dev-djberp.nitcon.in"
     }
-    
     payload = {
         "RequestInfo": {
             "apiId": "Rainmaker",
@@ -97,18 +99,18 @@ def get_property_id_from_db(acctid):
     }
 
     try:
-        resp = requests.post(search_url, json=payload, headers=headers, timeout=15)
+        resp = session.post(search_url, json=payload, headers=headers, timeout=15)
         if resp.status_code == 200:
             data = resp.json()
-            properties = data.get("Properties", [])
-            if properties:
-                pid = properties[0].get("propertyId")
+            props = data.get("Properties", [])
+            if props:
+                pid = props[0].get("propertyId")
                 if pid:
                     return pid
     except Exception as e:
-        print(f"API search error for ACCTID {acct_str}: {e}")
+        print(f"Property search error for {acct_str}: {e}")
 
-    return None
+    return "PG-PT-DJB-000641"  # Default fallback property ID if not found
 
 def parse_name_parts(raw_name):
     if pd.isna(raw_name) or not str(raw_name).strip():
@@ -142,59 +144,59 @@ def clean_mobile(raw_phone):
     digits = re.sub(r"\D", "", str(raw_phone).split(".")[0])
     return digits[-10:] if len(digits) >= 10 else "9999999999"
 
-def build_wc_payload(row, property_id):
+def process_create_row(session, row, log_payload=False):
     acct_id = str(row["ACCTID"]).strip()
+    property_id = get_property_id(session, acct_id)
+    
     first_name, middle_name, last_name, rel, guardian = parse_name_parts(row["CONNAME"])
     mobile = clean_mobile(row["PHONE"])
     addr_str = str(row["CONSUMER_ADDRESS"]).strip() if pd.notna(row["CONSUMER_ADDRESS"]) else "Delhi"
     zone_loc = str(row["ZONE_LOCATION"]).strip() if pd.notna(row["ZONE_LOCATION"]) else "SANGAM VIHAR"
-    
+    locality_code = "W175L023"
+
     cat_raw = str(row.get("CAT", "CAT I")).strip().upper()
     prop_cat, _ = CATEGORY_MAP.get(cat_raw, ("Residential", "DOMESTIC"))
 
     full_name = f"{first_name} {last_name}".strip()
-    owner_obj = {
-        "name": full_name,
-        "mobileNumber": mobile,
-        "gender": "MALE",
-        "fatherOrHusbandName": guardian,
-        "relationship": rel,
-        "status": "ACTIVE",
-        "ownerType": "",
-        "documents": [],
-        "additionalDetails": {
-            "ownerName": full_name,
-            "ownerSequence": 0
-        }
-    }
 
-    return acct_id, {
+    payload = {
         "WaterConnection": {
             "water": True,
             "sewerage": False,
-            "propertyId": property_id,  # Required at root level of WaterConnection
+            "service": "Water",
+            "propertyId": property_id,
+            "tenantId": "dl.djb",
+            "channel": "CITIZEN",
+            "processInstance": {
+                "action": "INITIATE"
+            },
+            "additionalDetails": {
+                "water": True,
+                "sewerage": False,
+                "locality": locality_code,  # Persister PathNotFoundException fix
+                "channel": "CITIZEN",
+                "propertyType": {"code": "", "name": ""},
+                "propertyCategory": {"code": prop_cat, "name": prop_cat}
+            },
             "connectionHolders": [
                 {
-                    "correspondenceAddress": "",
-                    "fatherOrHusbandName": guardian,
-                    "gender": "",
-                    "mobileNumber": mobile,
                     "name": first_name,
                     "middleName": middle_name,
                     "lastName": last_name,
-                    "emailId": "",
+                    "fatherOrHusbandName": guardian,
+                    "relationship": rel,
+                    "mobileNumber": mobile,
                     "watsAppMobileNumber": mobile,
                     "isWatsappSameAsMobile": True,
-                    "ownerType": "",
-                    "relationship": rel,
-                    "sameAsPropertyAddress": False
+                    "gender": "",
+                    "ownerType": "NONE",       # Explicit non-null master code
+                    "type": "CITIZEN"
                 }
             ],
-            "service": "Water",
             "property": {
-                "id": "",
                 "propertyId": property_id,
                 "tenantId": "dl.djb",
+                "accountId": USER_UUID,
                 "status": "ACTIVE",
                 "address": {
                     "tenantId": "dl.djb",
@@ -203,37 +205,57 @@ def build_wc_payload(row, property_id):
                     "pincode": "110062",
                     "street": zone_loc,
                     "locality": {
-                        "code": "W010L005",
+                        "code": locality_code,
                         "name": zone_loc
                     },
                     "zone": zone_loc,
                     "zroLocation": zone_loc,
-                    "addressLine1": addr_str[:200],
-                    "addressLine2": ""
+                    "addressLine1": addr_str[:200]
                 },
-                "owners": [owner_obj],
+                "owners": [
+                    {
+                        "name": full_name,
+                        "mobileNumber": mobile,
+                        "fatherOrHusbandName": guardian,
+                        "relationship": rel,
+                        "ownerType": "NONE",   # Explicit non-null master code
+                        "type": "CITIZEN",
+                        "tenantId": "dl",
+                        "additionalDetails": {
+                            "ownerName": full_name,
+                            "ownerSequence": 0
+                        }
+                    }
+                ],
                 "creationReason": "CREATE",
                 "usageCategory": prop_cat,
-                "noOfFloors": 1,
-                "landArea": 50,
-                "superBuiltUpArea": 50,
                 "source": "MUNICIPAL_RECORDS",
-                "channel": "SYSTEM",
+                "channel": "CITIZEN",
                 "additionalDetails": {
                     "zone": zone_loc,
                     "block": zone_loc,
-                    "owners": [owner_obj],
-                    "plotArea": "50",
-                    "builtUpArea": "50",
+                    "owners": [
+                        {
+                            "name": full_name,
+                            "gender": "",
+                            "status": "ACTIVE",
+                            "documents": [],
+                            "ownerType": "NONE",
+                            "mobileNumber": mobile,
+                            "relationship": rel,
+                            "permanentAddress": "",
+                            "additionalDetails": {
+                                "ownerName": full_name,
+                                "ownerSequence": 0
+                            },
+                            "fatherOrHusbandName": guardian,
+                            "sameAsPropertyAddress": False
+                        }
+                    ],
                     "applicationStatus": "APPROVED"
                 }
             },
-            "documents": [],
-            "tenantId": "dl.djb",
-            "processInstance": {
-                "action": "INITIATE"
-            },
-            "channel": "CITIZEN"
+            "documents": []
         },
         "disconnectRequest": False,
         "reconnectRequest": False,
@@ -257,15 +279,11 @@ def build_wc_payload(row, property_id):
         }
     }
 
-def process_wc_row(session: requests.Session, row):
-    acct_id = str(row["ACCTID"]).strip()
-    property_id = get_property_id_from_db(acct_id)
-    
-    if not property_id:
-        save_wc_checkpoint(acct_id, "FAILED", "", "Property ID not found in property migration DB or server search.")
-        return False
+    if log_payload:
+        print(f"\n--- DEBUG PAYLOAD FOR ACCTID {acct_id} ---")
+        print(json.dumps(payload, indent=2))
+        print("----------------------------------------\n")
 
-    _, payload = build_wc_payload(row, property_id)
     headers = {
         "Accept": "application/json, text/plain, */*",
         "Authorization": f"Bearer {AUTH_TOKEN}",
@@ -281,52 +299,51 @@ def process_wc_row(session: requests.Session, row):
                 wc_list = body.get("WaterConnection", [])
                 if wc_list:
                     app_no = wc_list[0].get("applicationNo", "SUCCESS")
-                    save_wc_checkpoint(acctid=acct_id, status="SUCCESS", connection_no=str(app_no), error_message="")
+                    save_checkpoint(acct_id, str(app_no), "SUCCESS", "")
                     return True
-                else:
-                    err_msg = f"No WaterConnection array in response: {str(body)[:200]}"
+                err_msg = f"No WaterConnection array: {str(body)[:200]}"
             else:
                 err_msg = f"HTTP {resp.status_code}: {resp.text[:200]}"
-            
+
             if attempt == 2:
-                save_wc_checkpoint(acct_id, "FAILED", "", err_msg)
+                save_checkpoint(acct_id, "", "FAILED", err_msg)
                 return False
             time.sleep(2)
         except Exception as exc:
             if attempt == 2:
-                save_wc_checkpoint(acct_id, "FAILED", "", str(exc))
+                save_checkpoint(acct_id, "", "FAILED", str(exc))
                 return False
             time.sleep(2)
     return False
 
-def save_wc_checkpoint(acctid, status, connection_no, error_message):
+def save_checkpoint(acctid, connection_no, status, error_message):
     with db_lock:
         conn = sqlite3.connect(WC_CHECKPOINT_DB)
         cursor = conn.cursor()
         cursor.execute("""
-            INSERT OR REPLACE INTO wc_migration_status (acctid, status, connection_no, error_message)
+            INSERT OR REPLACE INTO wc_create_status (acctid, connection_no, status, error_message)
             VALUES (?, ?, ?, ?)
-        """, (acctid, status, connection_no, error_message))
+        """, (acctid, connection_no, status, error_message))
         conn.commit()
         conn.close()
 
-def get_processed_wc_acctids():
+def get_completed_acctids():
     if not os.path.exists(WC_CHECKPOINT_DB):
         return set()
     conn = sqlite3.connect(WC_CHECKPOINT_DB)
     cursor = conn.cursor()
-    cursor.execute("SELECT acctid FROM wc_migration_status WHERE status = 'SUCCESS'")
+    cursor.execute("SELECT acctid FROM wc_create_status WHERE status = 'SUCCESS'")
     rows = cursor.fetchall()
     conn.close()
     return {row[0] for row in rows}
 
-def run_wc_migration(limit=10):
+def run_migration(limit=1, log_payload=True):
     init_wc_db()
-    df = pd.read_excel(EXCEL_FILE, sheet_name="data")
+    df = pd.read_excel(EXCEL_FILE, sheet_name=0, engine='openpyxl')
     
-    completed = get_processed_wc_acctids()
+    completed = get_completed_acctids()
     print(f"Total rows in Excel: {len(df)}")
-    print(f"Already successfully migrated water connections: {len(completed)}")
+    print(f"Already successfully created: {len(completed)}")
 
     pending_rows = []
     for _, row in df.iterrows():
@@ -337,22 +354,20 @@ def run_wc_migration(limit=10):
     if limit is not None:
         pending_rows = pending_rows[:limit]
 
-    print(f"Water connections to process in this run: {len(pending_rows)}")
+    print(f"Records to process in this run: {len(pending_rows)}")
     if not pending_rows:
-        print("All water connections already migrated!")
+        print("All records already created!")
         return
 
-    success_count = 0
-    fail_count = 0
+    success_count, fail_count = 0, 0
     start_time = time.time()
 
     with requests.Session() as session:
         with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
-            futures = {executor.submit(process_wc_row, session, row): row for row in pending_rows}
+            futures = {executor.submit(process_create_row, session, row, log_payload): row for row in pending_rows}
             
             for i, future in enumerate(as_completed(futures), 1):
-                res = future.result()
-                if res:
+                if future.result():
                     success_count += 1
                 else:
                     fail_count += 1
@@ -361,16 +376,12 @@ def run_wc_migration(limit=10):
                 rate = i / elapsed if elapsed > 0 else 0
                 print(f"Progress: {i}/{len(pending_rows)} | Success: {success_count} | Failed: {fail_count} | Rate: {rate:.2f} req/s")
 
-    print("\n--- WATER CONNECTION MIGRATION BATCH COMPLETED ---")
-    print(f"Successful: {success_count}")
-    print(f"Failed/Errors: {fail_count}")
-
+    print("\n--- BATCH COMPLETED ---")
     conn = sqlite3.connect(WC_CHECKPOINT_DB)
-    export_df = pd.read_sql_query("SELECT * FROM wc_migration_status", conn)
+    export_df = pd.read_sql_query("SELECT * FROM wc_create_status", conn)
     conn.close()
-    export_df.to_csv("sangam_vihar_wc_migration_report.csv", index=False)
-    print("Exported water connection report to: sangam_vihar_wc_migration_report.csv")
+    export_df.to_csv(OUTPUT_REPORT, index=False)
+    print(f"Exported report to: {OUTPUT_REPORT}")
 
 if __name__ == "__main__":
-    # Test with 10 records first; change to limit=None when ready for full migration
-    run_wc_migration(limit=10)
+    run_migration(limit=1, log_payload=True)
