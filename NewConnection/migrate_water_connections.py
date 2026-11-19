@@ -384,4 +384,4 @@ def run_migration(limit=1, log_payload=True):
     print(f"Exported report to: {OUTPUT_REPORT}")
 
 if __name__ == "__main__":
-    run_migration(limit=10, log_payload=True)
+    run_migration(limit=100, log_payload=True)

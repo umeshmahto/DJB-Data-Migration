@@ -1,0 +1,6 @@
+acctid,application_no,status,error_message
+24905941,WS_AP/DJB/2026-27/001711,SUCCESS,
+3351000,WS_AP/DJB/2026-27/001708,SUCCESS,
+12351000,WS_AP/DJB/2026-27/001709,SUCCESS,
+32351000,WS_AP/DJB/2026-27/001712,SUCCESS,
+22351000,WS_AP/DJB/2026-27/001710,FAILED,"HTTP 400: {""ResponseInfo"":null,""Errors"":[{""code"":""EG_WF_ERROR"",""message"":""[{\""code\"":\""INVALID ACTION\"",\""message\"":\""Action FORWARD_TO_ZRO not found in config for the businessId: WS_AP\\/DJB\\/2026-27\\/001710"
