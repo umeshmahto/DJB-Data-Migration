@@ -228,4 +228,4 @@ def run_wc_updates(limit=1, log_payload=True):
 
 if __name__ == "__main__":
     # Pehle limit=1 aur log_payload=True ke saath test karein
-    run_wc_updates(limit=1, log_payload=True)
+    run_wc_updates(limit=10, log_payload=True)
