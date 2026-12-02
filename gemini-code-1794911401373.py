@@ -15,7 +15,7 @@ if not AUTH_TOKEN:
 USER_UUID = os.getenv("DJB_USER_UUID", "d026732d-e098-4414-998d-8951ed2ae5d5")
 USER_ID = int(os.getenv("DJB_USER_ID", "1163"))
 
-EXCEL_FILE = "Sangam vihar data with dues.xlsx"
+EXCEL_FILE = "Sangam_Vihar_masterdata.xlsx"
 DB_CHECKPOINT = "migration_progress.db"
 MAX_WORKERS = 8  # Safe concurrency level for stability
 
@@ -318,4 +318,4 @@ def run_migration(limit=100):
 
 if __name__ == "__main__":
     # Change limit=100 to limit=None when you are ready to migrate all 24,050 rows
-    run_migration(limit=100)
+    run_migration(limit=None)
