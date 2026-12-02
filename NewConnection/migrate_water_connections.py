@@ -19,7 +19,7 @@ if not AUTH_TOKEN:
 USER_UUID = os.getenv("DJB_USER_UUID", "d026732d-e098-4414-998d-8951ed2ae5d5")
 USER_ID = int(os.getenv("DJB_USER_ID", "1163"))
 
-EXCEL_FILE = "Sangam vihar data with dues.xlsx"
+EXCEL_FILE = "Sangam_Vihar_masterdata.xlsx"
 DB_CHECKPOINT = "migration_progress.db"         # Property migration database
 WC_CHECKPOINT_DB = "wc_create_progress.db"     # Water Connection creation checkpoint
 OUTPUT_REPORT = "sangam_vihar_wc_migration_report.csv"
@@ -384,4 +384,4 @@ def run_migration(limit=1, log_payload=True):
     print(f"Exported report to: {OUTPUT_REPORT}")
 
 if __name__ == "__main__":
-    run_migration(limit=100, log_payload=True)
+    run_migration(limit=None, log_payload=False)
