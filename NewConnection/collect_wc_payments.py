@@ -32,7 +32,7 @@ SKIP_APPLICATIONS = {
 # Prefer update report if present, else fallback to migration report
 UPDATE_REPORT_FILE = "sangam_vihar_wc_update_report.csv"
 MIGRATION_REPORT_FILE = "sangam_vihar_wc_migration_report.csv"
-EXCEL_FILE = "Sangam vihar data with dues.xlsx"
+EXCEL_FILE = "Sangam_Vihar_masterdata.xlsx"
 
 PAYMENT_DB = "wc_payment_progress.db"
 OUTPUT_REPORT = "sangam_vihar_wc_payment_report.csv"
@@ -416,4 +416,4 @@ def run_wc_payments(limit=1, log_payload=True):
 
 if __name__ == "__main__":
     # Start with 1 record to verify behavior; set limit=None and log_payload=False for full batch
-    run_wc_payments(limit=10, log_payload=True)
+    run_wc_payments(limit=None, log_payload=False)
