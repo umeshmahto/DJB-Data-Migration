@@ -21,7 +21,7 @@ CITIZEN_UUID = os.getenv("DJB_USER_UUID", "d026732d-e098-4414-998d-8951ed2ae5d5"
 CITIZEN_ID = int(os.getenv("DJB_USER_ID", "1163"))
 
 TENANT_ID = "dl.djb"
-WORKFLOW_ACTION = "FORWARD_TO_ZRO"
+WORKFLOW_ACTION = "FORWARD_TO_EE"
 WORKFLOW_COMMENT = "ok"
 
 # Prefer payment/update reports if available, else fallback to migration report
@@ -426,4 +426,4 @@ def run_wc_forward(limit=1, log_payload=True):
 
 if __name__ == "__main__":
     # Start with 1 record to verify payload & response
-    run_wc_forward(limit=10, log_payload=True)
+    run_wc_forward(limit=None, log_payload=False)
