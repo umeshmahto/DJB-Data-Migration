@@ -30,7 +30,6 @@ acctid,application_no,status,error_message
 82351000,WS_AP/DJB/2026-27/001873,SUCCESS,
 87451000,WS_AP/DJB/2026-27/001874,SUCCESS,
 91351000,WS_AP/DJB/2026-27/001876,SUCCESS,
-22351000,WS_AP/DJB/2026-27/001710,FAILED,"HTTP 400: {""ResponseInfo"":null,""Errors"":[{""code"":""EG_WF_ERROR"",""message"":""[{\""code\"":\""INVALID ACTION\"",\""message\"":\""Action FORWARD_TO_EE not found in config for the businessId: WS_AP\\/DJB\\/2026-27\\/001710\"
 90451000,WS_AP/DJB/2026-27/001875,SUCCESS,
 111482504,WS_AP/DJB/2026-27/001878,SUCCESS,
 118451000,WS_AP/DJB/2026-27/001879,SUCCESS,
@@ -2486,3 +2485,4 @@ acctid,application_no,status,error_message
 9967351000,WS_AP/DJB/2026-27/004327,SUCCESS,
 9988451000,WS_AP/DJB/2026-27/004330,SUCCESS,
 9970451000,WS_AP/DJB/2026-27/004329,SUCCESS,
+22351000,WS_AP/DJB/2026-27/001710,FAILED,"HTTP 400: {""ResponseInfo"":null,""Errors"":[{""code"":""EG_WF_ERROR"",""message"":""[{\""code\"":\""INVALID ACTION\"",\""message\"":\""Action FORWARD_TO_ZRO not found in config for the businessId: WS_AP\\/DJB\\/2026-27\\/001710"

@@ -21,7 +21,7 @@ CITIZEN_UUID = os.getenv("DJB_USER_UUID", "d026732d-e098-4414-998d-8951ed2ae5d5"
 CITIZEN_ID = int(os.getenv("DJB_USER_ID", "1163"))
 
 TENANT_ID = "dl.djb"
-WORKFLOW_ACTION = "FORWARD_TO_EE"
+WORKFLOW_ACTION = "FORWARD_TO_DEALING_ASSISTENCE"
 WORKFLOW_COMMENT = "ok"
 
 # Prefer payment/update reports if available, else fallback to migration report
