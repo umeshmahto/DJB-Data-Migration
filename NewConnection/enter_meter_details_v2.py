@@ -647,4 +647,4 @@ def run_meter_md(limit=1, log_payload=True):
 
 if __name__ == "__main__":
     # Test with 1 record first; then change to limit=None, log_payload=False for full batch
-    run_meter_md(limit=10, log_payload=False)
+    run_meter_md(limit=100, log_payload=False)
