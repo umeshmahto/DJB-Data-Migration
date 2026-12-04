@@ -1,0 +1,2 @@
+acctid,application_no,meter_id,initial_reading,execution_date_ms,status,error_message
+23351000,WS_AP/DJB/2026-27/001853,NA,4253,1796384002386,SUCCESS,Status: PENDING_FOR_DEALING_ASSISTENCE_METER_VERIFICATION
