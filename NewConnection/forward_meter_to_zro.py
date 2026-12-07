@@ -484,4 +484,4 @@ def run_meter_forward_zro(limit=1, log_payload=True):
 
 if __name__ == "__main__":
     # Test with 1 record first; then change to limit=None, log_payload=False for the remaining 98
-    run_meter_forward_zro(limit=1, log_payload=True)
+    run_meter_forward_zro(limit=None, log_payload=False)
