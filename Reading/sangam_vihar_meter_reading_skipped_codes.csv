@@ -44,3 +44,7 @@ acctid,application_no,connection_no,billing_period,meter_status,reading_quality_
 8770351000,,,,Locked,NUW,1745,1767724200000,SKIPPED_UNSUPPORTED_CODE,Quality code 'NUW' (raw MTR_STATUS='NUW') not in MDMS; skipped for now.
 8854351000,,,,Locked,NUW,1117,1768156200000,SKIPPED_UNSUPPORTED_CODE,Quality code 'NUW' (raw MTR_STATUS='NUW') not in MDMS; skipped for now.
 8860351000,,,,Locked,NUW,2120,1767378600000,SKIPPED_UNSUPPORTED_CODE,Quality code 'NUW' (raw MTR_STATUS='NUW') not in MDMS; skipped for now.
+9160451000,,,,Locked,NUW,2072,1766428200000,SKIPPED_UNSUPPORTED_CODE,Quality code 'NUW' (raw MTR_STATUS='NUW') not in MDMS; skipped for now.
+9462744324,,,,Locked,NUW,10,1767724200000,SKIPPED_UNSUPPORTED_CODE,Quality code 'NUW' (raw MTR_STATUS='NUW') not in MDMS; skipped for now.
+9760351000,,,,Locked,NUW,2286,1767378600000,SKIPPED_UNSUPPORTED_CODE,Quality code 'NUW' (raw MTR_STATUS='NUW') not in MDMS; skipped for now.
+9958451000,,,,Locked,NUW,4228,1768847400000,SKIPPED_UNSUPPORTED_CODE,Quality code 'NUW' (raw MTR_STATUS='NUW') not in MDMS; skipped for now.

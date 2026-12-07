@@ -29,6 +29,7 @@ MD_EXCEL_FILE = "2025-05_md.xlsx"
 MD_SHEET_NAME = "2025-05"
 MASTER_EXCEL_FILE = "Sangam_Vihar_masterdata.xlsx"
 
+# Optional fixed billing period override (e.g. export METER_BILLING_PERIOD="20/11/2025 - 19/1/2026")
 FIXED_BILLING_PERIOD = os.getenv("METER_BILLING_PERIOD", "").strip()
 
 DEFAULT_LAST_READING = 0
@@ -54,17 +55,10 @@ METER_READING_DB = "wc_meter_reading_migration.db"
 MAIN_REPORT_CSV = "sangam_vihar_meter_reading_report.csv"
 SKIPPED_CODES_CSV = "sangam_vihar_meter_reading_skipped_codes.csv"
 MAX_WORKERS = 2
-PROGRESS_EVERY = 10
 
 IST_TZ = timezone(timedelta(hours=5, minutes=30))
 DAY_MS = 24 * 60 * 60 * 1000
 db_lock = threading.Lock()
-print_lock = threading.Lock()
-
-
-def log_console(msg):
-    with print_lock:
-        print(msg, flush=True)
 
 
 def format_10_digit_acctid(raw_val):
@@ -83,7 +77,7 @@ def format_10_digit_acctid(raw_val):
 def clean_code(raw_val):
     if raw_val is None or pd.isna(raw_val):
         return ""
-    return re.sub(r"[^A-Za-z0-9_]+", "", str(raw_val)).strip().upper()
+    return re.sub(r"[^A-Za-z0-9_]+", " ", str(raw_val)).strip().upper()
 
 
 def parse_reading_str(raw_val):
@@ -281,7 +275,7 @@ def load_md_rows():
     xls = pd.ExcelFile(MD_EXCEL_FILE)
     sheet = MD_SHEET_NAME if MD_SHEET_NAME in xls.sheet_names else xls.sheet_names[0]
     df_md = pd.read_excel(xls, sheet_name=sheet, dtype=str)
-    log_console(f"Loaded {len(df_md)} rows from '{MD_EXCEL_FILE}' [sheet: '{sheet}']")
+    print(f"Loaded {len(df_md)} rows from '{MD_EXCEL_FILE}' [sheet: '{sheet}']")
     return df_md
 
 
@@ -308,7 +302,7 @@ def search_wc_and_last_reading(session, acct_10, curr_date_ms, master_prior):
                 if raw_init is not None and str(raw_init).strip() != "":
                     init_read = int(float(raw_init))
     except Exception as exc:
-        log_console(f"[WC SEARCH ERR] oldConnectionNumber={acct_10}: {exc}")
+        print(f"[WC SEARCH ERR] oldConnectionNumber={acct_10}: {exc}")
 
     target_conn_no = conn_no or app_no
     if not target_conn_no:
@@ -334,7 +328,7 @@ def search_wc_and_last_reading(session, acct_10, curr_date_ms, master_prior):
                 if 0 < prev_date_ms < curr_date_ms:
                     return app_no, target_conn_no, prev_read, prev_date_ms
     except Exception as exc:
-        log_console(f"[MR SEARCH ERR] connectionNo={target_conn_no}: {exc}")
+        print(f"[MR SEARCH ERR] connectionNo={target_conn_no}: {exc}")
 
     prior = master_prior.get(acct_10) or {}
     if prior.get("last_date_ms") and prior["last_date_ms"] < curr_date_ms:
@@ -404,7 +398,7 @@ def process_row(session, row, master_prior, log_payload=False):
             "", "", "", "", meter_status, quality_code,
             curr_reading, curr_date_ms, "FAILED", "Missing ACCT_ID in Excel"
         )
-        return "FAILED", "Missing ACCT_ID"
+        return "FAILED"
 
     if quality_code in UNSUPPORTED_QUALITY_CODES:
         save_checkpoint(
@@ -412,7 +406,7 @@ def process_row(session, row, master_prior, log_payload=False):
             curr_reading, curr_date_ms, "SKIPPED_UNSUPPORTED_CODE",
             f"Quality code '{quality_code}' (raw MTR_STATUS='{raw_code}') not in MDMS; skipped for now."
         )
-        return "SKIPPED", f"{acct_10} [{quality_code}]"
+        return "SKIPPED"
 
     app_no, target_conn_no, last_reading, last_date_ms = search_wc_and_last_reading(
         session, acct_10, curr_date_ms, master_prior
@@ -423,7 +417,7 @@ def process_row(session, row, master_prior, log_payload=False):
             curr_reading, curr_date_ms, "FAILED",
             f"No WaterConnection found for oldConnectionNumber={acct_10}"
         )
-        return "FAILED", f"{acct_10} (WC not found)"
+        return "FAILED"
 
     if int(float(curr_reading)) < int(last_reading):
         curr_reading = str(last_reading)
@@ -436,14 +430,9 @@ def process_row(session, row, master_prior, log_payload=False):
     )
 
     if log_payload:
-        safe_payload = json.loads(json.dumps(payload))
-        if "RequestInfo" in safe_payload:
-            safe_payload["RequestInfo"]["authToken"] = "<REDACTED>"
-        log_console(
-            f"\n--- DEBUG METER READING PAYLOAD FOR {target_conn_no} (oldConnectionNumber={acct_10}) ---\n"
-            f"{json.dumps(safe_payload, indent=2)}\n"
-            f"---------------------------------------------------------------------------------------"
-        )
+        print(f"\n--- DEBUG METER READING PAYLOAD FOR {target_conn_no} (oldConnectionNumber={acct_10}) ---")
+        print(json.dumps(payload, indent=2))
+        print("---------------------------------------------------------------------------------------\n")
 
     for attempt in range(3):
         try:
@@ -459,7 +448,7 @@ def process_row(session, row, master_prior, log_payload=False):
                     curr_reading, curr_date_ms, "SUCCESS",
                     f"billingPeriod={billing_period}, meterStatus={meter_status}, qualityCode={quality_code}"
                 )
-                return "SUCCESS", f"{acct_10} -> {target_conn_no} ({billing_period})"
+                return "SUCCESS"
 
             if "INVALID_METER_READING_BILLING_PERIOD" in resp.text or "overlaps an existing billing cycle" in resp.text:
                 save_checkpoint(
@@ -467,7 +456,7 @@ def process_row(session, row, master_prior, log_payload=False):
                     curr_reading, curr_date_ms, "ALREADY_EXISTS",
                     f"Billing period '{billing_period}' overlaps/exists on {target_conn_no}: {resp.text[:180]}"
                 )
-                return "ALREADY_EXISTS", f"{acct_10} -> {target_conn_no} ({billing_period})"
+                return "ALREADY_EXISTS"
 
             if is_missing_mdms_code_error(resp.text, quality_code):
                 save_checkpoint(
@@ -475,7 +464,7 @@ def process_row(session, row, master_prior, log_payload=False):
                     curr_reading, curr_date_ms, "SKIPPED_UNSUPPORTED_CODE",
                     f"Skipped unsupported MDMS code '{quality_code}': HTTP {resp.status_code} {resp.text[:180]}"
                 )
-                return "SKIPPED", f"{acct_10} [{quality_code}]"
+                return "SKIPPED"
 
             err = f"HTTP {resp.status_code}: {resp.text[:220]}"
             if attempt == 2:
@@ -483,7 +472,7 @@ def process_row(session, row, master_prior, log_payload=False):
                     acct_10, app_no, target_conn_no, billing_period, meter_status, quality_code,
                     curr_reading, curr_date_ms, "FAILED", err
                 )
-                return "FAILED", f"{acct_10} -> {target_conn_no}: {err}"
+                return "FAILED"
             time.sleep(2)
         except Exception as exc:
             if attempt == 2:
@@ -491,13 +480,13 @@ def process_row(session, row, master_prior, log_payload=False):
                     acct_10, app_no, target_conn_no, billing_period, meter_status, quality_code,
                     curr_reading, curr_date_ms, "FAILED", str(exc)
                 )
-                return "FAILED", f"{acct_10} -> {target_conn_no}: {exc}"
+                return "FAILED"
             time.sleep(2)
 
-    return "FAILED", f"{acct_10} -> {target_conn_no}: max retries reached"
+    return "FAILED"
 
 
-def run_meter_reading_migration(limit=None, log_payload=False):
+def run_meter_reading_migration(limit=3, log_payload=True):
     init_db()
     df_md = load_md_rows()
     master_prior = load_master_prior_lookup()
@@ -512,9 +501,9 @@ def run_meter_reading_migration(limit=None, log_payload=False):
     if limit is not None:
         pending_rows = pending_rows[:limit]
 
-    log_console(f"Meter readings to process in this run: {len(pending_rows)}")
+    print(f"Meter readings to process in this run: {len(pending_rows)}")
     if not pending_rows:
-        log_console("All pending meter readings already processed!")
+        print("All pending meter readings already processed!")
         export_reports()
         return
 
@@ -528,27 +517,24 @@ def run_meter_reading_migration(limit=None, log_payload=False):
                 for r in pending_rows
             ]
             for i, fut in enumerate(as_completed(futures), 1):
-                res, detail = fut.result()
+                res = fut.result()
                 counts[res] = counts.get(res, 0) + 1
-                elapsed = time.time() - start
-                rate = i / elapsed if elapsed > 0 else 0
-
-                if res == "FAILED" or (limit is not None and limit <= 10):
-                    log_console(f"[{i}/{len(pending_rows)}] {res}: {detail}")
-
-                if i % PROGRESS_EVERY == 0 or i == len(pending_rows):
-                    log_console(
+                if i % 25 == 0 or i == len(pending_rows) or limit <= 5:
+                    elapsed = time.time() - start
+                    rate = i / elapsed if elapsed > 0 else 0
+                    print(
                         f"Progress: {i}/{len(pending_rows)} | Success: {counts['SUCCESS']} | "
                         f"AlreadyExists: {counts['ALREADY_EXISTS']} | Skipped: {counts['SKIPPED']} | "
-                        f"Failed: {counts['FAILED']} | Elapsed: {elapsed:.1f}s | Rate: {rate:.2f}/s"
+                        f"Failed: {counts['FAILED']} | Rate: {rate:.2f}/s"
                     )
 
     export_reports()
-    log_console("\n--- METER READING MIGRATION COMPLETED ---")
-    log_console(f"Summary: {counts}")
-    log_console(f"Main report: {MAIN_REPORT_CSV}")
-    log_console(f"Skipped unsupported codes report: {SKIPPED_CODES_CSV}")
+    print("\n--- METER READING MIGRATION COMPLETED ---")
+    print(f"Summary: {counts}")
+    print(f"Main report: {MAIN_REPORT_CSV}")
+    print(f"Skipped unsupported codes report: {SKIPPED_CODES_CSV}")
 
 
 if __name__ == "__main__":
-    run_meter_reading_migration(limit=None, log_payload=False)
+    # Pehle 3 records test karein; phir full batch ke liye limit=None, log_payload=False kar dein
+    run_meter_reading_migration(limit=3, log_payload=True)
