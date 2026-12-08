@@ -1,94 +1,97 @@
+#!/usr/bin/env python3
+"""DJB 2025-06 meter-reading migration (sequential, no SQLite DB).
+
+Key behaviour:
+- Reuses the user's 2025-06 one-by-one API migration flow.
+- Searches WaterConnection and meter readings before every create.
+- Skips an exact reading already persisted by an earlier run.
+- Never creates a second record for a timestamp that already has a conflicting reading.
+- Uses previous valid OK reading for AVERAGE/UNMT baseline; blank AVERAGE reading
+  is persisted as currentReading == lastReading (never silently converted to zero).
+- Does not invent a previous-reading date.
+- Dry-run by default. Pass --execute for live API creates.
+- No SQLite checkpoint: API search is the source of truth when rerunning this script.
+"""
+
+import argparse
+import csv
+import json
+import logging
 import os
 import re
+import sys
 import time
-import logging
 from datetime import datetime, timezone, timedelta
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
 import pandas as pd
 import requests
 
-# --- CONFIGURATION FOR ROUND 2025-06 (NO DB, 1-BY-1 SEQUENTIAL, DETAILED LOGS) ---
 CREATE_METER_READING_URL = "https://dev-djberp.nitcon.in/ws-calculator/meterConnection/_create"
 SEARCH_METER_READING_URL = "https://dev-djberp.nitcon.in/ws-calculator/meterConnection/_search"
 WC_SEARCH_URL = "https://dev-djberp.nitcon.in/ws-services/wc/_search"
 
-AUTH_TOKEN = os.getenv("DJB_AUTH_TOKEN", "").strip()
-if not AUTH_TOKEN:
-    raise RuntimeError(
-        "ERROR: DJB_AUTH_TOKEN is not set! "
-        "Run: export DJB_AUTH_TOKEN='your_token'"
-    )
+TENANT_ID = "dl.djb"
+DEFAULT_INPUT = "2025-06_md.xlsx"
+DEFAULT_SHEET = "2025-06"
+DEFAULT_MASTER = "Sangam_Vihar_masterdata.xlsx"
+DEFAULT_REPORT = "meter_reading_2025_06_resume_report.csv"
+DEFAULT_SKIPPED_REPORT = "meter_reading_2025_06_resume_skipped_codes.csv"
+DEFAULT_LOG = "meter_reading_2025_06_resume.log"
 
 EMPLOYEE_UUID = os.getenv("DJB_EMP_UUID", "780185e4-b5ba-42c0-a0e1-63a26c7a359f")
 EMPLOYEE_ID = int(os.getenv("DJB_EMP_ID", "866"))
-
-TENANT_ID = "dl.djb"
-MD_EXCEL_FILE = "2025-06_md.xlsx"
-MD_SHEET_NAME = "2025-06"
-MASTER_EXCEL_FILE = "Sangam_Vihar_masterdata.xlsx"
-
-FIXED_BILLING_PERIOD = os.getenv("METER_BILLING_PERIOD", "").strip()
-
-DEFAULT_LAST_READING = 0
-WORKING_STATUS_CODES = {"WORKING", "OK"}
-
-LOCKED_QUALITY_CODE_MAP = {
-    "UNMT": "UNMT",
-    "STP": "STP",
-    "NUW": "NUW",
-    "MLOC": "MLOC",
-    "DUST": "DUST",
-    "ADF": "ADF",
-    "NS": "NS",
-    "LOCKED": "LOCKED",
-}
-
-UNSUPPORTED_QUALITY_CODES = {
-    c.strip().upper()
-    for c in os.getenv("SKIP_QUALITY_CODES", "NUW").split(",")
-    if c.strip()
-}
-
-MAIN_REPORT_CSV = "sangam_vihar_meter_reading_report_2025_06.csv"
-SKIPPED_CODES_CSV = "sangam_vihar_meter_reading_skipped_codes_2025_06.csv"
-LOG_FILE = "migrate_2025_06.log"
-PROGRESS_EVERY = 10
-
 IST_TZ = timezone(timedelta(hours=5, minutes=30))
-DAY_MS = 24 * 60 * 60 * 1000
+EXCEL_EPOCH = datetime(1899, 12, 30, tzinfo=IST_TZ)
+
+# Only codes present in the DJBReadingQualityCode MDMS configuration are submitted.
+# The following are configured for AVERAGE billing in the supplied MDMS master.
+AVERAGE_QUALITY_CODES = {
+    "UNMT", "TEST", "MREV", "STP", "MTTM", "BYPS", "MLOC", "PLOC",
+    "RDDT", "ADF", "DUST", "VMMT", "MBUR", "NRES",
+}
+SUPPORTED_QUALITY_CODES = AVERAGE_QUALITY_CODES | {"OK"}
+WORKING_STATUS_CODES = {"WORKING", "OK"}
+DEFAULT_SKIP_CODES = {"NUW", "NS"}  # NUW and NS are not in the supplied active MDMS master.
+
+REPORT_FIELDS = [
+    "source_row", "acctid", "application_no", "connection_no", "billing_period",
+    "meter_status", "reading_quality_code", "last_reading", "last_reading_date_ms",
+    "current_reading", "current_reading_date_ms", "status", "reason", "payload_json",
+]
 
 
-def setup_logger():
-    logger = logging.getLogger("djb_mr_2025_06")
+def setup_logger(log_path: str) -> logging.Logger:
+    logger = logging.getLogger("djb_mr_2025_06_resume")
     logger.setLevel(logging.INFO)
     logger.handlers.clear()
-
-    formatter = logging.Formatter(
-        "%(asctime)s | %(levelname)s | %(message)s",
-        datefmt="%Y-%m-%d %H:%M:%S",
-    )
-
-    stream_handler = logging.StreamHandler()
-    stream_handler.setLevel(logging.INFO)
-    stream_handler.setFormatter(formatter)
-
-    file_handler = logging.FileHandler(LOG_FILE, mode="w", encoding="utf-8")
-    file_handler.setLevel(logging.INFO)
-    file_handler.setFormatter(formatter)
-
-    logger.addHandler(stream_handler)
-    logger.addHandler(file_handler)
+    fmt = logging.Formatter("%(asctime)s | %(levelname)s | %(message)s", "%Y-%m-%d %H:%M:%S")
+    sh = logging.StreamHandler()
+    sh.setFormatter(fmt)
+    fh = logging.FileHandler(log_path, mode="w", encoding="utf-8")
+    fh.setFormatter(fmt)
+    logger.addHandler(sh)
+    logger.addHandler(fh)
     return logger
 
 
-logger = setup_logger()
+def is_blank(value: Any) -> bool:
+    if value is None:
+        return True
+    try:
+        if pd.isna(value):
+            return True
+    except (TypeError, ValueError):
+        pass
+    return str(value).strip().lower() in {"", "nan", "none", "null", "na", "n/a", "-"}
 
 
-def format_10_digit_acctid(raw_val):
-    if raw_val is None or pd.isna(raw_val):
+def normalize_acctid(value: Any) -> str:
+    if is_blank(value):
         return ""
-    s = str(raw_val).strip()
-    if not s or s.lower() in {"nan", "none", "null"}:
-        return ""
+    s = str(value).strip()
     if re.fullmatch(r"\d+\.0", s):
         s = s[:-2]
     if s.isdigit() and len(s) < 10:
@@ -96,79 +99,86 @@ def format_10_digit_acctid(raw_val):
     return s
 
 
-def clean_code(raw_val):
-    if raw_val is None or pd.isna(raw_val):
+def normalize_code(value: Any) -> str:
+    if is_blank(value):
         return ""
-    return re.sub(r"[^A-Za-z0-9_]+", "", str(raw_val)).strip().upper()
+    return re.sub(r"[^A-Za-z0-9_]+", "", str(value)).upper()
 
 
-def parse_reading_str(raw_val):
-    if raw_val is None or pd.isna(raw_val):
-        return "0"
-    s = str(raw_val).strip()
-    if not s or s.lower() in {"nan", "none", "null", "na", "n/a", "-"}:
-        return "0"
-    if re.fullmatch(r"\d+\.0", s):
-        s = s[:-2]
+def parse_decimal(value: Any) -> Optional[Decimal]:
+    if is_blank(value):
+        return None
+    s = str(value).strip().replace(",", "")
     try:
-        num = float(s)
-        if num < 0:
-            return "0"
-        return str(int(num)) if num.is_integer() else str(num)
-    except ValueError:
-        return "0"
+        n = Decimal(s)
+    except InvalidOperation:
+        return None
+    if not n.is_finite() or n < 0:
+        return None
+    return n
 
 
-def parse_excel_date_to_ist_ms(raw_val, fallback_ms=None):
-    if raw_val is None or pd.isna(raw_val):
-        return fallback_ms
-    s = str(raw_val).strip()
-    if not s or s.lower() in {"nan", "none", "null", "na", "n/a", "-"}:
-        return fallback_ms
-    if re.fullmatch(r"\d+(\.0)?", s):
-        val_int = int(float(s))
-        return val_int * 1000 if val_int < 10**11 else val_int
-    ts = pd.to_datetime(s, errors="coerce")
+def decimal_text(value: Decimal) -> str:
+    s = format(value.normalize(), "f")
+    return "0" if s in {"-0", ""} else s
+
+
+def decimal_json_number(value: Decimal) -> int | float:
+    return int(value) if value == value.to_integral_value() else float(value)
+
+
+def parse_date_ms(value: Any) -> Optional[int]:
+    """Parse Excel serials, Unix seconds/ms and date strings into IST epoch ms."""
+    if is_blank(value):
+        return None
+    if isinstance(value, (int, float, Decimal)) or re.fullmatch(r"\d+(?:\.\d+)?", str(value).strip()):
+        try:
+            n = float(value)
+        except (TypeError, ValueError):
+            n = None
+        if n is not None:
+            # Excel date serials are ~20,000-80,000 for modern dates.
+            if 20000 <= n <= 80000:
+                dt = EXCEL_EPOCH + timedelta(days=n)
+                return int(dt.timestamp() * 1000)
+            # Unix timestamp in seconds.
+            if 1_000_000_000 <= n < 100_000_000_000:
+                return int(n * 1000)
+            # Unix timestamp in milliseconds.
+            if n >= 100_000_000_000:
+                return int(n)
+    ts = pd.to_datetime(str(value).strip(), errors="coerce", dayfirst=False)
     if pd.isna(ts):
-        ts = pd.to_datetime(s, dayfirst=True, errors="coerce")
+        ts = pd.to_datetime(str(value).strip(), errors="coerce", dayfirst=True)
     if pd.isna(ts):
-        return fallback_ms
-    dt_ist = datetime(ts.year, ts.month, ts.day, 0, 0, 0, tzinfo=IST_TZ)
-    return int(dt_ist.timestamp() * 1000)
+        return None
+    dt = datetime(ts.year, ts.month, ts.day, ts.hour, ts.minute, ts.second, tzinfo=IST_TZ)
+    return int(dt.timestamp() * 1000)
 
 
-def format_d_m_yyyy_ist(ms_val):
-    dt_ist = datetime.fromtimestamp(int(ms_val) / 1000, tz=IST_TZ)
-    return f"{dt_ist.day}/{dt_ist.month}/{dt_ist.year}"
+def date_label(ms: int) -> str:
+    return datetime.fromtimestamp(ms / 1000, tz=IST_TZ).strftime("%-d/%-m/%Y")
 
 
-def resolve_billing_period(last_date_ms, curr_date_ms):
-    if FIXED_BILLING_PERIOD:
-        return FIXED_BILLING_PERIOD
-    return f"{format_d_m_yyyy_ist(last_date_ms)} - {format_d_m_yyyy_ist(curr_date_ms)}"
+def resolve_status_and_rqc(raw_value: Any) -> Tuple[str, str, str]:
+    raw = normalize_code(raw_value)
+    if raw in WORKING_STATUS_CODES:
+        return "Working", "OK", raw
+    if raw in SUPPORTED_QUALITY_CODES:
+        return "Locked", raw, raw
+    return "", raw, raw
 
 
-def resolve_meter_status_and_quality(raw_mtr_status):
-    raw_code = clean_code(raw_mtr_status)
-    if raw_code in WORKING_STATUS_CODES:
-        return "Working", "OK", raw_code
-    quality_code = LOCKED_QUALITY_CODE_MAP.get(raw_code) or (raw_code if raw_code else "UNMT")
-    return "Locked", quality_code, raw_code
-
-
-def get_employee_request_info():
+def get_request_info(token: str) -> Dict[str, Any]:
     return {
         "apiId": "Rainmaker",
-        "authToken": AUTH_TOKEN,
+        "authToken": token,
         "userInfo": {
             "id": EMPLOYEE_ID,
-            "userName": "6201033951",
-            "salutation": None,
-            "name": "Umesh Kumar",
-            "gender": "MALE",
-            "mobileNumber": "6201033951",
-            "emailId": "umesh@gmail.com",
-            "altContactNumber": "",
+            "userName": os.getenv("DJB_EMP_USERNAME", "6201033951"),
+            "name": os.getenv("DJB_EMP_NAME", "DJB Migration Employee"),
+            "mobileNumber": os.getenv("DJB_EMP_MOBILE", "6201033951"),
+            "emailId": os.getenv("DJB_EMP_EMAIL", ""),
             "type": "EMPLOYEE",
             "active": True,
             "locale": "en_IN",
@@ -187,329 +197,482 @@ def get_employee_request_info():
     }
 
 
-def get_headers(app_no=""):
+def get_headers(token: str, app_no: str = "") -> Dict[str, str]:
     referer = (
-        f"https://dev-djberp.nitcon.in/digit-ui/employee/ws/consumption-details"
+        "https://dev-djberp.nitcon.in/digit-ui/employee/ws/consumption-details"
         f"?applicationNo={app_no}&tenantId={TENANT_ID}&service=WATER&from=WS_COMMON_CONNECTION_DETAIL"
-        if app_no
-        else "https://dev-djberp.nitcon.in/digit-ui/employee/ws/inbox"
+        if app_no else "https://dev-djberp.nitcon.in/digit-ui/employee/ws/inbox"
     )
     return {
         "accept": "application/json, text/plain, */*",
-        "accept-language": "en-US,en;q=0.9",
-        "authorization": f"Bearer {AUTH_TOKEN}",
         "content-type": "application/json;charset=UTF-8",
+        "authorization": f"Bearer {token}",
         "origin": "https://dev-djberp.nitcon.in",
         "referer": referer,
-        "user-agent": (
-            "Mozilla/5.0 (X11; Ubuntu; Linux x86_64) AppleWebKit/537.36 "
-            "(KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36"
-        ),
+        "user-agent": "Mozilla/5.0 (X11; Ubuntu; Linux x86_64) AppleWebKit/537.36 Chrome/156.0.0.0 Safari/537.36",
     }
 
 
-def load_master_prior_lookup():
-    prior_map = {}
-    if not os.path.exists(MASTER_EXCEL_FILE):
-        logger.warning(f"Master file '{MASTER_EXCEL_FILE}' not found; skipping prior master lookup.")
-        return prior_map
-
-    xls = pd.ExcelFile(MASTER_EXCEL_FILE)
-    sheet = "data" if "data" in xls.sheet_names else xls.sheet_names[0]
-    df_m = pd.read_excel(xls, sheet_name=sheet, dtype=str)
-    for _, r in df_m.iterrows():
-        acct_10 = format_10_digit_acctid(r.get("ACCTID"))
-        if not acct_10:
-            continue
-        read_val = parse_reading_str(r.get("ACTLRGMTRRD") or r.get("RGMTRRD"))
-        date_ms = parse_excel_date_to_ist_ms(r.get("ACTLMTRRDDT") or r.get("PREVMTRRDDT"))
-        prior_map[acct_10] = {
-            "last_reading": int(float(read_val)),
-            "last_date_ms": date_ms,
-        }
-    logger.info(f"Loaded {len(prior_map)} prior entries from '{MASTER_EXCEL_FILE}' [sheet: '{sheet}'].")
-    return prior_map
-
-
-def load_md_rows():
-    if not os.path.exists(MD_EXCEL_FILE):
-        raise FileNotFoundError(f"ERROR: '{MD_EXCEL_FILE}' not found in {os.getcwd()}")
-
-    xls = pd.ExcelFile(MD_EXCEL_FILE)
-    sheet = MD_SHEET_NAME if MD_SHEET_NAME in xls.sheet_names else xls.sheet_names[0]
-    df_md = pd.read_excel(xls, sheet_name=sheet, dtype=str)
-    logger.info(f"Loaded {len(df_md)} rows from '{MD_EXCEL_FILE}' [sheet: '{sheet}'].")
-    return df_md
-
-
-def query_wc_by_old_conn(session, old_conn_val):
-    resp = session.post(
-        WC_SEARCH_URL,
-        params={"tenantId": TENANT_ID, "oldConnectionNumber": old_conn_val},
-        json={"RequestInfo": get_employee_request_info()},
-        headers=get_headers(),
-        timeout=25,
+def post_json(session: requests.Session, url: str, token: str, params: Dict[str, Any], app_no: str = "") -> Dict[str, Any]:
+    response = session.post(
+        url,
+        params=params,
+        json={"RequestInfo": get_request_info(token)},
+        headers=get_headers(token, app_no),
+        timeout=30,
     )
-    if resp.status_code in (200, 201):
-        wc_list = resp.json().get("WaterConnection") or []
-        if wc_list:
-            return wc_list[0] or {}
-    else:
-        logger.warning(f"WC search HTTP {resp.status_code} for oldConnectionNumber={old_conn_val}: {resp.text[:160]}")
+    if response.status_code not in (200, 201):
+        raise RuntimeError(f"HTTP {response.status_code}: {response.text[:400]}")
+    try:
+        body = response.json()
+    except ValueError as exc:
+        raise RuntimeError(f"API returned non-JSON response: {response.text[:300]}") from exc
+    errors = body.get("Errors") or body.get("errors")
+    if errors:
+        raise RuntimeError(f"API business errors: {str(errors)[:400]}")
+    return body
+
+
+def find_water_connection(session: requests.Session, token: str, acctid: str) -> Tuple[Dict[str, Any], str]:
+    candidates = [acctid]
+    stripped = acctid.lstrip("0")
+    if stripped and stripped != acctid:
+        candidates.append(stripped)
+    for candidate in candidates:
+        body = post_json(
+            session, WC_SEARCH_URL, token,
+            {"tenantId": TENANT_ID, "oldConnectionNumber": candidate},
+        )
+        connections = body.get("WaterConnection") or []
+        if not connections:
+            continue
+        # Require an exact oldConnectionNo match if API returned that field.
+        exact = [c for c in connections if not c.get("oldConnectionNo") or str(c.get("oldConnectionNo")).strip() == candidate]
+        if len(exact) == 1:
+            connection = exact[0]
+            connection_no = str(connection.get("connectionNo") or "").strip()
+            if not connection_no:
+                raise RuntimeError("WaterConnection exists but connectionNo is blank; applicationNo will not be used as connectionNo.")
+            return connection, str(connection.get("applicationNo") or "").strip()
+        if len(exact) > 1 or len(connections) > 1:
+            raise RuntimeError(f"Ambiguous WaterConnection search for ACCT_ID={acctid}; returned {len(connections)} rows.")
+    raise LookupError(f"No WaterConnection found for oldConnectionNumber={acctid}")
+
+
+def search_meter_readings(session: requests.Session, token: str, connection_no: str, app_no: str) -> List[Dict[str, Any]]:
+    body = post_json(
+        session, SEARCH_METER_READING_URL, token,
+        {"tenantId": TENANT_ID, "connectionNos": connection_no, "offset": 0, "limit": 500},
+        app_no,
+    )
+    return body.get("meterReadings") or body.get("MeterReadings") or []
+
+
+def existing_reading_date(item: Dict[str, Any]) -> Optional[int]:
+    return parse_date_ms(item.get("currentReadingDate") or item.get("currentreadingdate"))
+
+
+def existing_reading_value(item: Dict[str, Any]) -> Optional[Decimal]:
+    return parse_decimal(item.get("currentReading", item.get("currentreading")))
+
+
+def existing_rqc(item: Dict[str, Any]) -> str:
+    value = item.get("readingQualityCode") or item.get("readingqualitycode")
+    if not value and isinstance(item.get("billingCycle"), dict):
+        value = item["billingCycle"].get("readingQualityCode")
+    return normalize_code(value)
+
+
+def inspect_existing_reading(
+    existing: List[Dict[str, Any]], current_date_ms: int, current_reading: Decimal,
+    meter_status: str, quality_code: str,
+) -> Tuple[str, str]:
+    same_date = [x for x in existing if existing_reading_date(x) == current_date_ms]
+    if same_date:
+        for item in same_date:
+            old_value = existing_reading_value(item)
+            old_status = str(item.get("meterStatus") or item.get("meterstatus") or "").strip().lower()
+            old_rqc = existing_rqc(item)
+            value_ok = old_value == current_reading
+            status_ok = old_status == meter_status.lower()
+            # If RQC is not exposed by _search, timestamp + value + meter status still
+            # proves the row exists; report the missing RQC for audit, but never duplicate it.
+            rqc_ok = (old_rqc == quality_code) if old_rqc else True
+            if value_ok and status_ok and rqc_ok:
+                suffix = "" if old_rqc else " (RQC not returned by search API; skipped by matching timestamp/value/status)"
+                return "ALREADY_EXISTS", "Identical meter reading already exists for this timestamp." + suffix
+        return "REVIEW_REQUIRED", "A meter reading already exists for this timestamp but value/status/RQC differs; duplicate create blocked."
+    later = [x for x in existing if (existing_reading_date(x) or 0) > current_date_ms]
+    if later:
+        return "REVIEW_REQUIRED", "A later meter reading already exists; historical insertion may overlap the billing sequence."
+    return "MISSING", "No meter reading exists for this timestamp."
+
+
+def valid_master_value(row: pd.Series, keys: List[str]) -> Optional[Decimal]:
+    for key in keys:
+        value = parse_decimal(row.get(key))
+        if value is not None:
+            return value
     return None
 
 
-def search_wc_and_last_reading(session, acct_10, curr_date_ms, master_prior):
-    app_no = ""
-    conn_no = ""
-    init_read = DEFAULT_LAST_READING
-    matched_old_conn = ""
-
-    candidates = [acct_10]
-    stripped = acct_10.lstrip("0")
-    if stripped and stripped != acct_10:
-        candidates.append(stripped)
-
-    for cand in candidates:
-        try:
-            wc0 = query_wc_by_old_conn(session, cand)
-            if wc0:
-                matched_old_conn = cand
-                app_no = str(wc0.get("applicationNo") or "").strip()
-                conn_no = str(wc0.get("connectionNo") or "").strip()
-                raw_init = wc0.get("initialMeterReading")
-                if raw_init is not None and str(raw_init).strip() != "":
-                    init_read = int(float(raw_init))
-                break
-        except Exception as exc:
-            logger.error(f"WC search exception for oldConnectionNumber={cand}: {exc}")
-
-    target_conn_no = conn_no or app_no
-    if not target_conn_no:
-        return "", "", DEFAULT_LAST_READING, None, ""
-
-    try:
-        mr_resp = session.post(
-            SEARCH_METER_READING_URL,
-            params={"tenantId": TENANT_ID, "connectionNos": target_conn_no},
-            json={"RequestInfo": get_employee_request_info()},
-            headers=get_headers(app_no or target_conn_no),
-            timeout=25,
-        )
-        if mr_resp.status_code in (200, 201):
-            readings = mr_resp.json().get("meterReadings") or []
-            if readings:
-                latest = max(
-                    readings,
-                    key=lambda x: int(x.get("currentReadingDate") or 0)
-                )
-                prev_read = int(float(latest.get("currentReading") or init_read))
-                prev_date_ms = int(latest.get("currentReadingDate") or 0)
-                if 0 < prev_date_ms < curr_date_ms:
-                    return app_no, target_conn_no, prev_read, prev_date_ms, matched_old_conn
-    except Exception as exc:
-        logger.error(f"Meter reading search exception for connectionNo={target_conn_no}: {exc}")
-
-    prior = master_prior.get(acct_10) or {}
-    if prior.get("last_date_ms") and prior["last_date_ms"] < curr_date_ms:
-        return app_no, target_conn_no, prior.get("last_reading", init_read), prior["last_date_ms"], matched_old_conn
-
-    fallback_prev_ms = int(curr_date_ms) - (60 * DAY_MS)
-    return app_no, target_conn_no, prior.get("last_reading", init_read), fallback_prev_ms, matched_old_conn
+def valid_master_date(row: pd.Series, keys: List[str]) -> Optional[int]:
+    for key in keys:
+        value = parse_date_ms(row.get(key))
+        if value is not None:
+            return value
+    return None
 
 
-def build_meter_reading_payload(
-    connection_no, billing_period, curr_reading, curr_date_ms,
-    last_reading, last_date_ms, meter_status, quality_code
-):
+def load_master_lookup(path: str, logger: logging.Logger) -> Dict[str, Dict[str, Any]]:
+    lookup: Dict[str, Dict[str, Any]] = {}
+    if not Path(path).exists():
+        logger.warning("Master Excel %s not found; only API/initial-meter baselines will be used.", path)
+        return lookup
+    xls = pd.ExcelFile(path)
+    sheet = "data" if "data" in xls.sheet_names else xls.sheet_names[0]
+    df = pd.read_excel(xls, sheet_name=sheet, dtype=str)
+    for _, row in df.iterrows():
+        acctid = normalize_acctid(row.get("ACCTID"))
+        if not acctid:
+            continue
+        value = valid_master_value(row, ["ACTLRGMTRRD", "RGMTRRD"])
+        date_ms = valid_master_date(row, ["ACTLMTRRDDT", "PREVMTRRDDT"])
+        if value is not None and date_ms is not None:
+            lookup[acctid] = {"reading": value, "date_ms": date_ms}
+    logger.info("Loaded %d dated prior-reading records from %s [sheet=%s].", len(lookup), path, sheet)
+    return lookup
+
+
+def resolve_previous_reading(
+    existing: List[Dict[str, Any]], connection: Dict[str, Any], master: Dict[str, Any], current_date_ms: int,
+) -> Tuple[Optional[Decimal], Optional[int], str]:
+    # For DJB AVERAGE RQCs, use the most recent earlier OK cycle as the register baseline.
+    earlier_ok = [
+        x for x in existing
+        if existing_reading_date(x) is not None
+        and existing_reading_date(x) < current_date_ms
+        and existing_rqc(x) == "OK"
+    ]
+    if earlier_ok:
+        latest = max(earlier_ok, key=lambda x: existing_reading_date(x) or 0)
+        value = existing_reading_value(latest)
+        date_ms = existing_reading_date(latest)
+        if value is not None and date_ms is not None:
+            return value, date_ms, "Latest earlier OK reading from meterConnection/_search"
+
+    if master.get("reading") is not None and master.get("date_ms") is not None and master["date_ms"] < current_date_ms:
+        return master["reading"], master["date_ms"], "Master Excel previous reading"
+
+    initial_value = parse_decimal(connection.get("initialMeterReading"))
+    initial_date = None
+    for key in ("initialMeterReadingDate", "initialReadingDate", "meterInstallationDate", "meterInstalledDate", "connectionExecutionDate"):
+        initial_date = parse_date_ms(connection.get(key))
+        if initial_date is not None:
+            break
+    if initial_value is not None and initial_date is not None and initial_date < current_date_ms:
+        return initial_value, initial_date, "WaterConnection initialMeterReading + installation/execution date"
+    if initial_value is not None:
+        return None, None, "WaterConnection initialMeterReading exists but a valid earlier effective date is missing."
+    return None, None, "No earlier OK reading, dated master reading, or dated initial meter reading found."
+
+
+def build_payload(token: str, connection_no: str, billing_period: str, current_reading: Decimal,
+                  current_date_ms: int, last_reading: Decimal, last_date_ms: int,
+                  meter_status: str, quality_code: str) -> Dict[str, Any]:
     return {
         "meterReadings": {
             "billingPeriod": billing_period,
             "connectionNo": connection_no,
-            "currentReading": str(curr_reading),
-            "currentReadingDate": int(curr_date_ms),
-            "lastReading": last_reading,
+            "currentReading": decimal_text(current_reading),
+            "currentReadingDate": int(current_date_ms),
+            "lastReading": decimal_json_number(last_reading),
             "lastReadingDate": int(last_date_ms),
             "meterStatus": meter_status,
             "readingQualityCode": quality_code,
             "tenantId": TENANT_ID,
         },
-        "RequestInfo": get_employee_request_info(),
+        "RequestInfo": get_request_info(token),
     }
 
 
-def is_missing_mdms_code_error(resp_text, quality_code):
-    txt = (resp_text or "").lower()
-    qc = (quality_code or "").lower()
-    if "billing_period" in txt or "billing period" in txt or "billing cycle" in txt:
-        return False
-    return ("readingqualitycode" in txt or "reading quality" in txt) and (
-        qc in txt or "mdms" in txt or "not found" in txt or "invalid" in txt
+def masked_payload(payload: Dict[str, Any]) -> str:
+    copy = json.loads(json.dumps(payload))
+    if copy.get("RequestInfo", {}).get("authToken"):
+        copy["RequestInfo"]["authToken"] = "***MASKED***"
+    return json.dumps(copy, ensure_ascii=False, separators=(",", ":"))
+
+
+def api_response_success(response: requests.Response) -> Tuple[bool, str]:
+    if response.status_code not in (200, 201):
+        return False, f"HTTP {response.status_code}: {response.text[:400]}"
+    try:
+        body = response.json()
+    except ValueError:
+        return False, f"HTTP {response.status_code}, non-JSON response: {response.text[:300]}"
+    if body.get("Errors") or body.get("errors"):
+        return False, f"Business errors: {str(body.get('Errors') or body.get('errors'))[:400]}"
+    info = body.get("ResponseInfo") or body.get("responseInfo") or {}
+    status = str(info.get("status") or "").strip().lower()
+    if status and status not in {"successful", "success"}:
+        return False, f"API ResponseInfo.status={status}: {str(body)[:350]}"
+    return True, f"HTTP {response.status_code}; ResponseInfo.status={status or 'not returned'}"
+
+
+def write_report_row(writer: csv.DictWriter, handle, rec: Dict[str, Any]) -> None:
+    writer.writerow({key: rec.get(key, "") for key in REPORT_FIELDS})
+    handle.flush()
+
+
+def process_one(
+    session: requests.Session, token: str, row: pd.Series, source_row: int,
+    master_lookup: Dict[str, Dict[str, Any]], skip_codes: set[str], execute: bool,
+    log_payload: bool, logger: logging.Logger,
+) -> Dict[str, Any]:
+    acctid = normalize_acctid(row.get("ACCT_ID"))
+    current_date_ms = parse_date_ms(row.get("CURRENTREADATE"))
+    raw_status = row.get("MTR_STATUS")
+    meter_status, quality_code, raw_code = resolve_status_and_rqc(raw_status)
+    source_reading = parse_decimal(row.get("CURRENTREADING"))
+
+    rec = {"source_row": source_row, "acctid": acctid, "application_no": "", "connection_no": "",
+           "billing_period": "", "meter_status": meter_status, "reading_quality_code": quality_code,
+           "last_reading": "", "last_reading_date_ms": "", "current_reading": "",
+           "current_reading_date_ms": current_date_ms or "", "status": "", "reason": "", "payload_json": ""}
+
+    def finish(status: str, reason: str, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        rec["status"] = status
+        rec["reason"] = reason
+        if payload is not None:
+            rec["payload_json"] = masked_payload(payload)
+        logger.info("[%s] %s | acctid=%s | connection=%s | RQC=%s | %s", source_row, status, acctid, rec["connection_no"], quality_code, reason)
+        return rec
+
+    if not acctid:
+        return finish("REVIEW_REQUIRED", "ACCT_ID is blank/invalid.")
+    if current_date_ms is None:
+        return finish("REVIEW_REQUIRED", "CURRENTREADATE is blank/invalid; date was not fabricated.")
+    if not raw_code:
+        return finish("REVIEW_REQUIRED", "MTR_STATUS is blank; meterStatus/RQC cannot be derived.")
+    if quality_code in skip_codes:
+        return finish("SKIPPED_UNSUPPORTED_CODE", f"RQC {quality_code} is configured in --skip-quality-codes.")
+    if quality_code not in SUPPORTED_QUALITY_CODES:
+        return finish("SKIPPED_UNSUPPORTED_CODE", f"RQC {quality_code} is not in the supplied active DJBReadingQualityCode MDMS master; not submitted.")
+
+    try:
+        connection, app_no = find_water_connection(session, token, acctid)
+        connection_no = str(connection.get("connectionNo") or "").strip()
+        rec["application_no"] = app_no
+        rec["connection_no"] = connection_no
+    except LookupError as exc:
+        return finish("SKIPPED_NO_CONNECTION", str(exc))
+    except Exception as exc:
+        return finish("FAILED", f"WaterConnection search failed: {exc}")
+
+    try:
+        existing = search_meter_readings(session, token, connection_no, app_no)
+    except Exception as exc:
+        return finish("FAILED", f"Meter reading search failed; create not attempted: {exc}")
+
+    previous, previous_date_ms, previous_source = resolve_previous_reading(
+        existing, connection, master_lookup.get(acctid, {}), current_date_ms
     )
+    if previous is None or previous_date_ms is None:
+        return finish("REVIEW_REQUIRED", previous_source)
+    if previous_date_ms >= current_date_ms:
+        return finish("REVIEW_REQUIRED", f"Previous reading date is not earlier than current date. Source: {previous_source}")
 
+    # RQC AVERAGE: a blank meter value is not zero. Preserve the register baseline.
+    if source_reading is None:
+        if quality_code in AVERAGE_QUALITY_CODES:
+            current_reading = previous
+            reading_source_note = "Blank AVERAGE reading normalized to previous reading; no zero invented."
+        else:
+            return finish("REVIEW_REQUIRED", "CURRENTREADING is blank/invalid for ACTUAL RQC.")
+    else:
+        current_reading = source_reading
+        reading_source_note = "Current reading taken from Excel."
 
-def export_reports(records):
-    if not records:
-        logger.warning("No records generated; skipping CSV export.")
-        return
-    df_all = pd.DataFrame(records)
-    df_all.to_csv(MAIN_REPORT_CSV, index=False)
-
-    df_skipped = df_all[df_all["status"] == "SKIPPED_UNSUPPORTED_CODE"].copy()
-    df_skipped.to_csv(SKIPPED_CODES_CSV, index=False)
-    logger.info(f"Exported '{MAIN_REPORT_CSV}' ({len(df_all)} rows) and '{SKIPPED_CODES_CSV}' ({len(df_skipped)} rows).")
-
-
-def process_row_one_by_one(session, idx, total, row, master_prior):
-    acct_10 = format_10_digit_acctid(row.get("ACCT_ID"))
-    curr_reading = parse_reading_str(row.get("CURRENTREADING"))
-    curr_date_ms = parse_excel_date_to_ist_ms(
-        row.get("CURRENTREADATE"), fallback_ms=int(time.time() * 1000)
+    state, existing_reason = inspect_existing_reading(
+        existing, current_date_ms, current_reading, meter_status, quality_code
     )
-    meter_status, quality_code, raw_code = resolve_meter_status_and_quality(
-        row.get("MTR_STATUS")
-    )
+    if state == "ALREADY_EXISTS":
+        return finish("ALREADY_EXISTS", existing_reason)
+    if state == "REVIEW_REQUIRED":
+        return finish("REVIEW_REQUIRED", existing_reason)
 
-    def make_record(app_no, conn_no, billing_period, status, reason):
-        return {
-            "acctid": acct_10,
-            "application_no": app_no,
-            "connection_no": conn_no,
-            "billing_period": billing_period,
-            "meter_status": meter_status,
-            "reading_quality_code": quality_code,
-            "current_reading": str(curr_reading),
-            "current_reading_date_ms": curr_date_ms,
-            "status": status,
-            "reason_or_error": reason,
-        }
+    if current_reading < previous:
+        return finish("REVIEW_REQUIRED", f"Current reading {current_reading} is lower than previous reading {previous}; no automatic clamping. {previous_source}")
 
-    if not acct_10:
-        msg = f"[{idx}/{total}] FAILED | ACCT_ID missing in Excel row"
-        logger.error(msg)
-        return "FAILED", make_record("", "", "", "FAILED", "Missing ACCT_ID in Excel")
+    billing_period = f"{date_label(previous_date_ms)} - {date_label(current_date_ms)}"
+    rec.update({
+        "billing_period": billing_period,
+        "last_reading": decimal_text(previous),
+        "last_reading_date_ms": previous_date_ms,
+        "current_reading": decimal_text(current_reading),
+    })
+    payload = build_payload(token, connection_no, billing_period, current_reading, current_date_ms,
+                            previous, previous_date_ms, meter_status, quality_code)
+    if log_payload:
+        logger.info("[%s] PAYLOAD (token masked): %s", source_row, masked_payload(payload))
 
-    if quality_code in UNSUPPORTED_QUALITY_CODES:
-        msg = f"[{idx}/{total}] SKIPPED | acctid={acct_10} | qualityCode={quality_code} (raw={raw_code}) not in MDMS"
-        logger.info(msg)
-        return "SKIPPED", make_record(
-            "", "", "", "SKIPPED_UNSUPPORTED_CODE",
-            f"Quality code '{quality_code}' (raw MTR_STATUS='{raw_code}') not in MDMS; skipped for now."
-        )
+    if not execute:
+        return finish("DRY_RUN_READY", f"{reading_source_note} Previous source: {previous_source}", payload)
 
-    app_no, target_conn_no, last_reading, last_date_ms, matched_old_conn = search_wc_and_last_reading(
-        session, acct_10, curr_date_ms, master_prior
-    )
-    if not target_conn_no or last_date_ms is None:
-        msg = f"[{idx}/{total}] FAILED | acctid={acct_10} | No WaterConnection found for oldConnectionNumber={acct_10}"
-        logger.error(msg)
-        return "FAILED", make_record(
-            app_no, target_conn_no, "", "FAILED",
-            f"No WaterConnection found for oldConnectionNumber={acct_10}"
-        )
-
-    if int(float(curr_reading)) < int(last_reading):
-        curr_reading = str(last_reading)
-
-    billing_period = resolve_billing_period(last_date_ms, curr_date_ms)
-    logger.info(
-        f"[{idx}/{total}] CREATE_ATTEMPT | acctid={acct_10} (matched={matched_old_conn}) -> "
-        f"conn={target_conn_no} | period='{billing_period}' | status={meter_status}/{quality_code} | "
-        f"reading={curr_reading} (last={last_reading})"
-    )
-
-    payload = build_meter_reading_payload(
-        target_conn_no, billing_period, curr_reading, curr_date_ms,
-        last_reading, last_date_ms, meter_status, quality_code
-    )
-
-    for attempt in range(3):
+    # Do not blindly retry a POST after a timeout. Re-search first to avoid duplicate creation.
+    for attempt in range(1, 4):
         try:
-            resp = session.post(
-                CREATE_METER_READING_URL,
-                json=payload,
-                headers=get_headers(app_no or target_conn_no),
-                timeout=30,
-            )
-            if resp.status_code in (200, 201):
-                logger.info(f"[{idx}/{total}] SUCCESS | acctid={acct_10} -> conn={target_conn_no} | period='{billing_period}'")
-                return "SUCCESS", make_record(
-                    app_no, target_conn_no, billing_period, "SUCCESS",
-                    f"billingPeriod={billing_period}, meterStatus={meter_status}, qualityCode={quality_code}"
-                )
+            response = session.post(CREATE_METER_READING_URL, json=payload,
+                                    headers=get_headers(token, app_no or connection_no), timeout=35)
+            ok, response_reason = api_response_success(response)
+            if ok:
+                return finish("SUCCESS", f"{response_reason}. {reading_source_note} Previous source: {previous_source}", payload)
 
-            if "INVALID_METER_READING_BILLING_PERIOD" in resp.text or "overlaps an existing billing cycle" in resp.text:
-                logger.info(f"[{idx}/{total}] ALREADY_EXISTS | acctid={acct_10} -> conn={target_conn_no} | period='{billing_period}'")
-                return "ALREADY_EXISTS", make_record(
-                    app_no, target_conn_no, billing_period, "ALREADY_EXISTS",
-                    f"Billing period '{billing_period}' overlaps/exists on {target_conn_no}: {resp.text[:180]}"
-                )
+            response_text = response.text or ""
+            if "INVALID_METER_READING_BILLING_PERIOD" in response_text or "overlaps an existing billing cycle" in response_text.lower():
+                # The overlap error is not proof that the exact same reading exists.
+                try:
+                    refreshed = search_meter_readings(session, token, connection_no, app_no)
+                    state2, reason2 = inspect_existing_reading(refreshed, current_date_ms, current_reading, meter_status, quality_code)
+                    if state2 == "ALREADY_EXISTS":
+                        return finish("ALREADY_EXISTS", "Create returned overlap; follow-up search confirmed exact reading. " + reason2, payload)
+                except Exception:
+                    pass
+                return finish("REVIEW_REQUIRED", f"Billing-period overlap; exact reading was not confirmed. {response_reason}", payload)
 
-            if is_missing_mdms_code_error(resp.text, quality_code):
-                logger.warning(f"[{idx}/{total}] SKIPPED_MDMS | acctid={acct_10} -> conn={target_conn_no} | code={quality_code}")
-                return "SKIPPED", make_record(
-                    app_no, target_conn_no, billing_period, "SKIPPED_UNSUPPORTED_CODE",
-                    f"Skipped unsupported MDMS code '{quality_code}': HTTP {resp.status_code} {resp.text[:180]}"
-                )
-
-            err = f"HTTP {resp.status_code}: {resp.text[:220]}"
-            logger.warning(f"[{idx}/{total}] RETRY {attempt + 1}/3 | acctid={acct_10} -> conn={target_conn_no} | {err}")
-            if attempt == 2:
-                logger.error(f"[{idx}/{total}] FAILED | acctid={acct_10} -> conn={target_conn_no} | {err}")
-                return "FAILED", make_record(
-                    app_no, target_conn_no, billing_period, "FAILED", err
-                )
+            if attempt == 3:
+                return finish("FAILED", response_reason, payload)
+            logger.warning("[%s] Create attempt %d/3 failed: %s", source_row, attempt, response_reason)
             time.sleep(2)
-        except Exception as exc:
-            logger.warning(f"[{idx}/{total}] EXC RETRY {attempt + 1}/3 | acctid={acct_10} -> conn={target_conn_no} | {exc}")
-            if attempt == 2:
-                logger.error(f"[{idx}/{total}] FAILED | acctid={acct_10} -> conn={target_conn_no} | {exc}")
-                return "FAILED", make_record(
-                    app_no, target_conn_no, billing_period, "FAILED", str(exc)
-                )
+        except requests.RequestException as exc:
+            # Request may have reached the server. Search before considering another POST.
+            try:
+                refreshed = search_meter_readings(session, token, connection_no, app_no)
+                state2, reason2 = inspect_existing_reading(refreshed, current_date_ms, current_reading, meter_status, quality_code)
+                if state2 == "ALREADY_EXISTS":
+                    return finish("SUCCESS_CONFIRMED_AFTER_TIMEOUT", "Create response was lost; search confirms the reading exists. " + reason2, payload)
+                if state2 == "REVIEW_REQUIRED":
+                    return finish("REVIEW_REQUIRED", "Create outcome uncertain after request exception; search found a timestamp conflict. " + reason2, payload)
+            except Exception as search_exc:
+                return finish("FAILED", f"Create request exception ({exc}); follow-up search also failed ({search_exc}); not retried to avoid duplicate.", payload)
+            if attempt == 3:
+                return finish("FAILED", f"Create request failed after {attempt} attempts: {exc}", payload)
+            logger.warning("[%s] Create request exception attempt %d/3; no matching reading found, retrying: %s", source_row, attempt, exc)
             time.sleep(2)
 
-    logger.error(f"[{idx}/{total}] FAILED | acctid={acct_10} -> conn={target_conn_no} | max retries reached")
-    return "FAILED", make_record(
-        app_no, target_conn_no, billing_period, "FAILED", "max retries reached"
-    )
+    return finish("FAILED", "Create attempts exhausted without confirmed success.", payload)
 
 
-def run_meter_reading_migration(limit=None):
-    df_md = load_md_rows()
-    master_prior = load_master_prior_lookup()
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Resume-safe DJB 2025-06 meter-reading migration using the user's sequential script flow.")
+    parser.add_argument("--input", default=DEFAULT_INPUT)
+    parser.add_argument("--sheet", default=DEFAULT_SHEET)
+    parser.add_argument("--master-file", default=DEFAULT_MASTER)
+    parser.add_argument("--report", default=DEFAULT_REPORT)
+    parser.add_argument("--skipped-report", default=DEFAULT_SKIPPED_REPORT)
+    parser.add_argument("--log", default=DEFAULT_LOG)
+    parser.add_argument("--offset", type=int, default=0, help="Zero-based Excel data-row offset.")
+    parser.add_argument("--limit", default="all", help="Number of rows to process, or 'all'.")
+    parser.add_argument("--skip-quality-codes", default="NUW,NS", help="Comma-separated RQCs to skip; default NUW,NS.")
+    parser.add_argument("--workers", type=int, default=1, help="Only 1 is supported; processing is sequential.")
+    parser.add_argument("--execute", action="store_true", help="Actually call _create. Without this flag the script only dry-runs.")
+    parser.add_argument("--log-payload", action="store_true", help="Log payload with authToken masked.")
+    return parser.parse_args()
 
-    rows = [row for _, row in df_md.iterrows()]
-    if limit is not None:
-        rows = rows[:limit]
 
-    total = len(rows)
-    logger.info(f"Starting [2025-06] 1-by-1 meter reading migration (no DB) for {total} rows. Log file: '{LOG_FILE}'")
+def main() -> int:
+    args = parse_args()
+    token = os.getenv("DJB_AUTH_TOKEN", "").strip()
+    if not token:
+        print("ERROR: DJB_AUTH_TOKEN is not set. Run: export DJB_AUTH_TOKEN='your_fresh_token'", file=sys.stderr)
+        return 2
+    if args.workers != 1:
+        print("ERROR: This script is sequential; pass --workers 1.", file=sys.stderr)
+        return 2
+    if args.offset < 0:
+        print("ERROR: --offset cannot be negative.", file=sys.stderr)
+        return 2
+    try:
+        limit = None if str(args.limit).lower() == "all" else int(args.limit)
+        if limit is not None and limit < 1:
+            raise ValueError
+    except ValueError:
+        print("ERROR: --limit must be a positive integer or 'all'.", file=sys.stderr)
+        return 2
 
-    records = []
-    counts = {"SUCCESS": 0, "ALREADY_EXISTS": 0, "SKIPPED": 0, "FAILED": 0}
-    start = time.time()
+    logger = setup_logger(args.log)
+    input_path = Path(args.input)
+    if not input_path.exists():
+        logger.error("Input Excel not found: %s", input_path)
+        return 2
+    xls = pd.ExcelFile(input_path)
+    sheet = args.sheet if args.sheet in xls.sheet_names else (xls.sheet_names[0] if len(xls.sheet_names) == 1 else None)
+    if not sheet:
+        logger.error("Sheet '%s' not found. Available sheets: %s", args.sheet, xls.sheet_names)
+        return 2
+    df = pd.read_excel(xls, sheet_name=sheet, dtype=str)
+    required = {"ACCT_ID", "MTR_STATUS", "CURRENTREADATE", "CURRENTREADING"}
+    missing = required - set(df.columns)
+    if missing:
+        logger.error("Missing required Excel columns: %s", sorted(missing))
+        return 2
+    if "BILL_ROUND_ID" in df.columns:
+        rounds = sorted({str(x).strip() for x in df["BILL_ROUND_ID"].dropna().unique()})
+        if rounds and rounds != ["2025-06"]:
+            logger.error("Input has unexpected BILL_ROUND_ID values: %s", rounds)
+            return 2
+    if df["ACCT_ID"].map(normalize_acctid).duplicated().any():
+        dupes = df.loc[df["ACCT_ID"].map(normalize_acctid).duplicated(keep=False), "ACCT_ID"].tolist()
+        logger.error("Duplicate ACCT_ID values exist in Excel; stopping. Examples: %s", dupes[:10])
+        return 2
 
-    with requests.Session() as session:
-        for i, row in enumerate(rows, 1):
-            res, rec = process_row_one_by_one(session, i, total, row, master_prior)
-            records.append(rec)
-            counts[res] = counts.get(res, 0) + 1
-            elapsed = time.time() - start
-            rate = i / elapsed if elapsed > 0 else 0
+    master_lookup: Dict[str, Dict[str, Any]] = {}
+    if Path(args.master_file).exists():
+        master_lookup = load_master_lookup(args.master_file, logger)
+    else:
+        logger.warning("Master file not found (%s). Baseline will use API readings or WaterConnection initial reading only.", args.master_file)
 
-            if i % PROGRESS_EVERY == 0 or i == total:
-                logger.info(
-                    f"SUMMARY [{i}/{total}] | Success={counts['SUCCESS']} | "
-                    f"AlreadyExists={counts['ALREADY_EXISTS']} | Skipped={counts['SKIPPED']} | "
-                    f"Failed={counts['FAILED']} | Elapsed={elapsed:.1f}s | Rate={rate:.2f}/s"
-                )
+    start = args.offset
+    end = len(df) if limit is None else min(len(df), start + limit)
+    if start >= len(df):
+        logger.error("Offset %d is beyond Excel rows (%d).", start, len(df))
+        return 2
+    work = df.iloc[start:end]
+    mode = "LIVE EXECUTION" if args.execute else "DRY RUN (NO _create CALLS)"
+    logger.info("Starting 2025-06 sequential migration: mode=%s, rows=%d, offset=%d, input=%s, sheet=%s", mode, len(work), start, input_path, sheet)
+    logger.info("Existing readings are checked via meterConnection/_search before every create. No local DB is used.")
 
-    export_reports(records)
-    logger.info("--- METER READING MIGRATION (2025-06, 1-BY-1, NO DB) COMPLETED ---")
-    logger.info(f"Final Counts: {counts}")
-    logger.info(f"Main report: {MAIN_REPORT_CSV} | Skipped report: {SKIPPED_CODES_CSV} | Log: {LOG_FILE}")
+    skip_codes = {normalize_code(x) for x in args.skip_quality_codes.split(",") if normalize_code(x)}
+    counts: Dict[str, int] = {}
+    Path(args.report).parent.mkdir(parents=True, exist_ok=True)
+    with open(args.report, "w", newline="", encoding="utf-8-sig") as report_file:
+        writer = csv.DictWriter(report_file, fieldnames=REPORT_FIELDS)
+        writer.writeheader()
+        with requests.Session() as session:
+            for processed, (df_index, row) in enumerate(work.iterrows(), start=1):
+                excel_row = int(df_index) + 2
+                rec = process_one(session, token, row, excel_row, master_lookup, skip_codes,
+                                  args.execute, args.log_payload, logger)
+                write_report_row(writer, report_file, rec)
+                counts[rec["status"]] = counts.get(rec["status"], 0) + 1
+                if processed % 10 == 0 or processed == len(work):
+                    logger.info("PROGRESS %d/%d | %s", processed, len(work), counts)
+
+    try:
+        report_df = pd.read_csv(args.report, dtype=str)
+        skipped = report_df[report_df["status"].astype(str).str.startswith("SKIPPED")]
+        skipped.to_csv(args.skipped_report, index=False)
+    except Exception as exc:
+        logger.warning("Could not create skipped-code report: %s", exc)
+
+    logger.info("--- 2025-06 MIGRATION FINISHED ---")
+    logger.info("Mode: %s", mode)
+    logger.info("Final counts: %s", counts)
+    logger.info("Report: %s | Log: %s", args.report, args.log)
+    if not args.execute:
+        logger.info("DRY RUN ONLY: no meter reading create request was sent. Add --execute for live migration.")
+    return 0
 
 
 if __name__ == "__main__":
-    run_meter_reading_migration(limit=None)
+    raise SystemExit(main())
