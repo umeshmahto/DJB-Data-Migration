@@ -1,0 +1,13 @@
+source_row,acctid,application_no,connection_no,billing_period,meter_status,reading_quality_code,last_reading,last_reading_date_ms,current_reading,current_reading_date_ms,status,reason,payload_json
+44,0170351000,,,,,NUW,,,,1783362600000,SKIPPED_UNSUPPORTED_CODE,RQC NUW is configured in --skip-quality-codes.,
+259,0871351000,,,,,NUW,,,,1781980200000,SKIPPED_UNSUPPORTED_CODE,RQC NUW is configured in --skip-quality-codes.,
+517,1844351000,,,,,NUW,,,,1784226600000,SKIPPED_UNSUPPORTED_CODE,RQC NUW is configured in --skip-quality-codes.,
+930,3441351000,,,,,NUW,,,,1782930600000,SKIPPED_UNSUPPORTED_CODE,RQC NUW is configured in --skip-quality-codes.,
+1159,4346351000,,,,,NUW,,,,1782757800000,SKIPPED_UNSUPPORTED_CODE,RQC NUW is configured in --skip-quality-codes.,
+1162,4360451000,,,,,NUW,,,,1782239400000,SKIPPED_UNSUPPORTED_CODE,RQC NUW is configured in --skip-quality-codes.,
+1173,4381351000,,,,,NUW,,,,1782066600000,SKIPPED_UNSUPPORTED_CODE,RQC NUW is configured in --skip-quality-codes.,
+1186,4455351000,,,,,NUW,,,,1782153000000,SKIPPED_UNSUPPORTED_CODE,RQC NUW is configured in --skip-quality-codes.,
+1289,4871351000,,,,,NUW,,,,1782239400000,SKIPPED_UNSUPPORTED_CODE,RQC NUW is configured in --skip-quality-codes.,
+1384,5255351000,,,,,NUW,,,,1782153000000,SKIPPED_UNSUPPORTED_CODE,RQC NUW is configured in --skip-quality-codes.,
+2419,9171351000,,,,,NUW,,,,1783017000000,SKIPPED_UNSUPPORTED_CODE,RQC NUW is configured in --skip-quality-codes.,
+2494,9461351000,,,,,NUW,,,,1782585000000,SKIPPED_UNSUPPORTED_CODE,RQC NUW is configured in --skip-quality-codes.,
