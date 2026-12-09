@@ -1,0 +1,5 @@
+source_row,acctid,application_no,connection_no,billing_period,meter_status,reading_quality_code,last_reading,last_reading_date_ms,current_reading,current_reading_date_ms,status,reason,payload_json
+1430,5441351000,,,,,NS,,,,1786300200000,SKIPPED_UNSUPPORTED_CODE,RQC NS is configured in --skip-quality-codes.,
+1462,5561351000,,,,,NS,,,,1786905000000,SKIPPED_UNSUPPORTED_CODE,RQC NS is configured in --skip-quality-codes.,
+1886,7321351000,,,,,NS,,,,1789583400000,SKIPPED_UNSUPPORTED_CODE,RQC NS is configured in --skip-quality-codes.,
+2523,9590351000,,,,,NUW,,,,1790015400000,SKIPPED_UNSUPPORTED_CODE,RQC NUW is configured in --skip-quality-codes.,
